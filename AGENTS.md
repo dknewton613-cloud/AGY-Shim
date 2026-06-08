@@ -48,15 +48,22 @@ This project supports an optional local knowledge graph at `graphify-out/`.
 - Cancellation and timeout terminate the full Windows process tree.
 - Verification: 43 tests pass, including a real slow-child timeout test.
 
-## Current Milestone
-
 **M2 live gate - Clairvoyance compatibility**
 
-- Restart Clairvoyance while this branch is checked out.
-- Create a new Gemini/AGY-Shim Staff session.
-- Verify authentication, prompt response, workspace, memory, and cancellation.
-- Do not begin the Antigravity runtime move until this compatibility gate
-  passes.
+- `ACP_V03_OK` returned cleanly through a new Gemini Staff turn.
+- An interrupted prompt recovered and returned `RECOVERY_OK`.
+- `/chat list` returned an immediate unsupported-command error without
+  occupying the Staff session.
+
+## Current Milestone
+
+**M3 - Antigravity runtime adapter**
+
+- Define the neutral runtime interface used by ACP request dispatch.
+- Move Antigravity process lifecycle, conversation discovery, database polling,
+  and error interpretation behind the adapter.
+- Preserve the provider-neutral direct entry point and optional Clairvoyance
+  compatibility layer.
 
 ## Open Risks
 
@@ -72,9 +79,8 @@ This project supports an optional local knowledge graph at `graphify-out/`.
 - Created `refactor/v0.3-acp-foundation` from released `v0.2.3`.
 - Ada and Turing completed architecture and compatibility reviews under
   `scratch/v0.3/`.
-- M1, M2, and slash-command/timeout hardening are complete.
-- Next action: run the live Clairvoyance compatibility gate, then begin M3
-  Antigravity runtime extraction.
+- M1 and M2 are complete, hardened, and live-validated through Clairvoyance.
+- Next action: begin M3 Antigravity runtime extraction.
 - Last verified baseline: 43 tests passed; six `.cmd` and six `.exe` discovery
   probes returned expected versions.
 - Last verified baseline: 20 deterministic tests passed for v0.2.3.
