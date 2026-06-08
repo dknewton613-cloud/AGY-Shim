@@ -72,6 +72,54 @@ prompt_lock = threading.Lock()
 cancellation_events = {}
 cancellation_events_lock = threading.Lock()
 
+
+DEFAULT_PROMPT_TIMEOUT_SECONDS = 900.0
+
+
+def get_prompt_timeout_seconds():
+    raw_value = os.environ.get("AGY_SHIM_PROMPT_TIMEOUT_SECONDS")
+    if raw_value is None:
+        return DEFAULT_PROMPT_TIMEOUT_SECONDS
+    try:
+        value = float(raw_value)
+    except ValueError:
+        return DEFAULT_PROMPT_TIMEOUT_SECONDS
+    if value <= 0:
+        return DEFAULT_PROMPT_TIMEOUT_SECONDS
+    return value
+
+
+def unsupported_slash_command(prompt_text):
+    if not prompt_text.startswith("/"):
+        return None
+    command = prompt_text.split(None, 1)[0].lower()
+    if command == "/model":
+        return None
+    return command
+
+
+def terminate_process_tree(proc):
+    if not proc or proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5.0,
+            )
+        except Exception as error:
+            log_event(
+                "process_tree_termination_failed",
+                error=error_category(error),
+            )
+    if proc.poll() is None:
+        proc.terminate()
+
+
 def opaque_id(value):
     if not value:
         return "none"
@@ -727,7 +775,7 @@ def poll_db_loop(session_id, conversations_dir, holder, stop_event):
                         proc = active_processes.get(session_id)
                         if proc and proc.poll() is None:
                             log_event("realtime_subprocess_termination", session=opaque_id(session_id))
-                            proc.terminate()
+                            terminate_process_tree(proc)
                             
             time.sleep(0.2)
             
@@ -877,7 +925,12 @@ def handle_prompt(req_id, params, session_store, conversations_dir):
     prompt_text = "\n".join([p.get("text", "") for p in prompt_list if p.get("type") == "text"])
     prompt_text = prompt_text.strip()
     
-    if prompt_text.startswith("/model"):
+    prompt_command = (
+        prompt_text.split(None, 1)[0].lower()
+        if prompt_text.startswith("/")
+        else None
+    )
+    if prompt_command == "/model":
         log_event("model_command_intercepted", prompt=prompt_text)
         return {
             "jsonrpc": "2.0",
@@ -885,6 +938,22 @@ def handle_prompt(req_id, params, session_store, conversations_dir):
             "result": {
                 "stopReason": "end_turn"
             }
+        }
+
+    slash_command = unsupported_slash_command(prompt_text)
+    if slash_command:
+        log_event("unsupported_slash_command", command=slash_command)
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32000,
+                "message": (
+                    f"Error: Unsupported slash command: {slash_command}. "
+                    "Slash commands are host- or provider-specific and are "
+                    "not forwarded to Antigravity."
+                ),
+            },
         }
         
     before_snapshot = get_conversation_snapshot(conversations_dir)
@@ -910,6 +979,9 @@ def handle_prompt(req_id, params, session_store, conversations_dir):
     
     stop_event = threading.Event()
     holder = ConversationIdHolder(conversation_id, last_step_idx)
+    prompt_timeout = get_prompt_timeout_seconds()
+    prompt_deadline = time.monotonic() + prompt_timeout
+    prompt_timed_out = False
     
     poll_thread = threading.Thread(
         target=poll_db_loop,
@@ -949,7 +1021,7 @@ def handle_prompt(req_id, params, session_store, conversations_dir):
             with cancellation_events_lock:
                 is_cancelled = cancellation_events.get(session_id, False)
             if is_cancelled:
-                proc.terminate()
+                terminate_process_tree(proc)
                 proc.wait()
                 raise Exception("cancelled_after_spawn")
             active_processes[session_id] = proc
@@ -958,6 +1030,10 @@ def handle_prompt(req_id, params, session_store, conversations_dir):
         new_conv_id = None
         if not conversation_id:
             while proc.poll() is None and not new_conv_id:
+                if time.monotonic() >= prompt_deadline:
+                    prompt_timed_out = True
+                    terminate_process_tree(proc)
+                    break
                 new_conv_id = scan_for_new_conv(conversations_dir, before_snapshot)
                 if new_conv_id:
                     log_event(
@@ -996,8 +1072,21 @@ def handle_prompt(req_id, params, session_store, conversations_dir):
         stdout_thread = threading.Thread(target=read_stdout, args=(proc.stdout,))
         stdout_thread.start()
         
-        # Wait for process to exit
-        proc.wait()
+        # Wait for process to exit within the same deadline used while
+        # discovering a new conversation.
+        if not prompt_timed_out:
+            remaining = max(0.0, prompt_deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                prompt_timed_out = True
+                terminate_process_tree(proc)
+        if prompt_timed_out:
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
         
         stderr_thread.join()
         stdout_thread.join()
@@ -1042,6 +1131,24 @@ def handle_prompt(req_id, params, session_store, conversations_dir):
                 conversation=opaque_id(final_conv_id),
                 step=final_last_step_idx,
             )
+
+        if prompt_timed_out:
+            log_event(
+                "prompt_timed_out",
+                session=opaque_id(session_id),
+                timeout_seconds=prompt_timeout,
+            )
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "message": (
+                        "Error: Antigravity prompt timed out after "
+                        f"{prompt_timeout:g} seconds."
+                    ),
+                },
+            }
             
         if proc.returncode != 0:
             with cancellation_events_lock:
@@ -1120,7 +1227,7 @@ def handle_prompt(req_id, params, session_store, conversations_dir):
                             "orphaned_subprocess_cleanup",
                             session=opaque_id(session_id),
                         )
-                        proc_to_kill.terminate()
+                        terminate_process_tree(proc_to_kill)
                         proc_to_kill.wait(timeout=1.0)
                 except Exception as e:
                     log_event("subprocess_cleanup_failed", error=error_category(e))
@@ -1157,7 +1264,7 @@ def handle_cancel(req_id, params):
                 "subprocess_terminating",
                 session=opaque_id(session_id),
             )
-            proc.terminate()
+            terminate_process_tree(proc)
             
     return {
         "jsonrpc": "2.0",

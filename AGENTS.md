@@ -39,6 +39,15 @@ This project supports an optional local knowledge graph at `graphify-out/`.
 - Malformed sizes and truncated message bodies have focused regression tests.
 - Verification: 40 tests pass.
 
+**M2 reliability hardening**
+
+- Unsupported slash commands such as `/chat` are rejected before Antigravity
+  starts; the existing `/model` interception remains supported.
+- Ordinary prompts default to a 900-second execution timeout, configurable with
+  `AGY_SHIM_PROMPT_TIMEOUT_SECONDS`.
+- Cancellation and timeout terminate the full Windows process tree.
+- Verification: 43 tests pass, including a real slow-child timeout test.
+
 ## Current Milestone
 
 **M2 live gate - Clairvoyance compatibility**
@@ -63,9 +72,9 @@ This project supports an optional local knowledge graph at `graphify-out/`.
 - Created `refactor/v0.3-acp-foundation` from released `v0.2.3`.
 - Ada and Turing completed architecture and compatibility reviews under
   `scratch/v0.3/`.
-- M1 and M2 implementation are complete.
+- M1, M2, and slash-command/timeout hardening are complete.
 - Next action: run the live Clairvoyance compatibility gate, then begin M3
   Antigravity runtime extraction.
-- Last verified baseline: 40 tests passed; six `.cmd` and six `.exe` discovery
+- Last verified baseline: 43 tests passed; six `.cmd` and six `.exe` discovery
   probes returned expected versions.
 - Last verified baseline: 20 deterministic tests passed for v0.2.3.

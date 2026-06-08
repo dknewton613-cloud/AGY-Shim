@@ -1,15 +1,20 @@
 import os
 import sqlite3
 import sys
+import time
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(TESTS_DIR)
 sys.path.insert(0, os.path.join(PROJECT_ROOT, "src"))
 
 from agy_shim.main import (
+    SessionStore,
     build_child_environment,
     check_agy_logs_for_error,
+    get_prompt_timeout_seconds,
+    handle_prompt,
     read_response_from_db,
+    unsupported_slash_command,
 )
 
 
@@ -84,3 +89,54 @@ def test_realtime_check_can_defer_unrecovered_auth_error(tmp_path):
         )
         is None
     )
+
+
+def test_prompt_timeout_defaults_and_configuration(monkeypatch):
+    monkeypatch.delenv("AGY_SHIM_PROMPT_TIMEOUT_SECONDS", raising=False)
+    assert get_prompt_timeout_seconds() == 900.0
+
+    monkeypatch.setenv("AGY_SHIM_PROMPT_TIMEOUT_SECONDS", "12.5")
+    assert get_prompt_timeout_seconds() == 12.5
+
+    monkeypatch.setenv("AGY_SHIM_PROMPT_TIMEOUT_SECONDS", "invalid")
+    assert get_prompt_timeout_seconds() == 900.0
+
+
+def test_only_model_slash_command_is_supported():
+    assert unsupported_slash_command("ordinary prompt") is None
+    assert unsupported_slash_command("/model gemini") is None
+    assert unsupported_slash_command("/chat list") == "/chat"
+
+
+def test_prompt_timeout_terminates_slow_antigravity(tmp_path, monkeypatch):
+    profile = tmp_path / "profile"
+    workspace = tmp_path / "workspace"
+    conversations = profile / ".gemini" / "antigravity-cli" / "conversations"
+    profile.mkdir()
+    workspace.mkdir()
+    conversations.mkdir(parents=True)
+
+    mock_agy = os.path.join(TESTS_DIR, "fixtures", "mock_agy.cmd")
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    monkeypatch.setenv("AGY_PATH", mock_agy)
+    monkeypatch.setenv("AGY_SHIM_ALLOW_BYPASS", "1")
+    monkeypatch.setenv("AGY_MOCK_SLOW_DELAY", "5")
+    monkeypatch.setenv("AGY_SHIM_PROMPT_TIMEOUT_SECONDS", "0.2")
+
+    store = SessionStore()
+    store.set_workspace(str(workspace))
+    store.save_session("timeout-session", None, -1)
+
+    started = time.monotonic()
+    response = handle_prompt(
+        1,
+        {
+            "sessionId": "timeout-session",
+            "prompt": [{"type": "text", "text": "Take too long"}],
+        },
+        store,
+        str(conversations),
+    )
+
+    assert time.monotonic() - started < 3
+    assert "timed out after 0.2 seconds" in response["error"]["message"]
