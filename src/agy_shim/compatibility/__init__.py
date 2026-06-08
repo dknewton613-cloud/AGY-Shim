@@ -1,0 +1,1 @@
+"""Optional host compatibility adapters."""

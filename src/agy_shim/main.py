@@ -23,6 +23,24 @@ import re
 from pathlib import Path
 
 try:
+    from agy_shim.compatibility.clairvoyance import (
+        agent_info as clairvoyance_agent_info,
+        extract_provider as extract_clairvoyance_provider,
+        handle_discovery_command,
+        provider_models as clairvoyance_provider_models,
+    )
+    from agy_shim.version import VERSION
+except ModuleNotFoundError:
+    # Launchers execute this file directly from a source checkout.
+    from compatibility.clairvoyance import (
+        agent_info as clairvoyance_agent_info,
+        extract_provider as extract_clairvoyance_provider,
+        handle_discovery_command,
+        provider_models as clairvoyance_provider_models,
+    )
+    from version import VERSION
+
+try:
     import msvcrt
 except ImportError:
     msvcrt = None
@@ -30,46 +48,6 @@ except ImportError:
 def verify_platform():
     if sys.platform != "win32":
         raise OSError("AGY-Shim is Windows-only. Unsupported platform.")
-
-
-PROVIDER_MODELS = {
-    "gemini": {
-        "availableModels": [
-            {"modelId": "gemini-1.5-pro", "name": "Gemini 1.5 Pro", "description": "Google Gemini 1.5 Pro"},
-            {"modelId": "gemini-1.5-flash", "name": "Gemini 1.5 Flash", "description": "Google Gemini 1.5 Flash"}
-        ],
-        "currentModelId": "gemini-1.5-pro"
-    },
-    "claude": {
-        "availableModels": [
-            {"modelId": "claude-3-5-sonnet", "name": "Claude 3.5 Sonnet", "description": "Anthropic Claude 3.5 Sonnet"},
-            {"modelId": "claude-3-opus", "name": "Claude 3 Opus", "description": "Anthropic Claude 3 Opus"}
-        ],
-        "currentModelId": "claude-3-5-sonnet"
-    },
-    "copilot": {
-        "availableModels": [
-            {"modelId": "gpt-4o", "name": "GPT-4o", "description": "OpenAI GPT-4o"},
-            {"modelId": "claude-3-5-sonnet", "name": "Claude 3.5 Sonnet", "description": "Anthropic Claude 3.5 Sonnet"}
-        ],
-        "currentModelId": "gpt-4o"
-    },
-    "codex": {
-        "availableModels": [
-            {"modelId": "gpt-4o", "name": "GPT-4o", "description": "OpenAI GPT-4o"},
-            {"modelId": "gpt-4", "name": "GPT-4", "description": "OpenAI GPT-4"}
-        ],
-        "currentModelId": "gpt-4o"
-    },
-    "cursor": {
-        "availableModels": [
-            {"modelId": "claude-3-5-sonnet", "name": "Claude 3.5 Sonnet", "description": "Anthropic Claude 3.5 Sonnet"},
-            {"modelId": "gpt-4o", "name": "GPT-4o", "description": "OpenAI GPT-4o"},
-            {"modelId": "gpt-4", "name": "GPT-4", "description": "OpenAI GPT-4"}
-        ],
-        "currentModelId": "claude-3-5-sonnet"
-    }
-}
 
 
 # Keep generated runtime logs together when running from a checkout.
@@ -1225,47 +1203,31 @@ def handle_cancel(req_id, params):
 
 def main():
     global prompt_running
-    provider = "gemini" # default fallback
-    args = sys.argv[1:]
-    
-    if len(args) >= 2 and args[0] == "--provider":
-        provider = args[1].lower()
-        args = args[2:]
-        
-    if args:
-        arg = args[0].lower()
-        if arg in ("--version", "-v", "version"):
-            # Return matching version for the provider as detected by Clairvoyance
-            versions = {
-                "copilot": "1.0.59",
-                "claude": "2.1.165",
-                "codex": "0.137.0",
-                "gemini": "0.45.1",
-                "cursor": "1.0.0"
-            }
-            print(versions.get(provider, "1.0.0"))
+    provider, args = extract_clairvoyance_provider(sys.argv[1:])
+
+    if provider:
+        discovery = handle_discovery_command(provider, args)
+        if discovery.handled:
+            if discovery.output:
+                print(discovery.output)
+            elif args:
+                log_event("cli_subcommand_ignored", command=args[0].lower())
             sys.exit(0)
-        elif arg in ("--help", "-h", "help"):
-            print(f"Gemini ACP Shim (Masquerading as {provider})")
-            sys.exit(0)
-        elif "acp" in arg:
-            # Consume the acp command and proceed to the JSON-RPC loop
+        if args and "acp" in args[0].lower():
             args = args[1:]
-        else:
-            # Handle specific CLI subcommands queried by Clairvoyance
-            if arg in ("status", "whoami"):
-                print("Logged in as user")
-                sys.exit(0)
-            elif arg in ("models", "--list-models", "--model", "-m"):
-                # Print available models for the provider
-                provider_models = PROVIDER_MODELS.get(provider, PROVIDER_MODELS["cursor"])
-                for model in provider_models["availableModels"]:
-                    print(model["modelId"])
-                sys.exit(0)
-            else:
-                # Mock success for other subcommands (e.g. "mcp", "about") to prevent hanging on stdin
-                log_event("cli_subcommand_ignored", command=arg)
-                sys.exit(0)
+    elif args and args[0].lower() == "acp":
+        args = args[1:]
+    elif args and args[0].lower() in ("--version", "-v", "version"):
+        print(VERSION)
+        sys.exit(0)
+    elif args and args[0].lower() in ("--help", "-h", "help"):
+        print("Antigravity ACP Bridge")
+        sys.exit(0)
+    elif args:
+        sys.stderr.write(
+            "Error: provider-neutral mode accepts only the optional 'acp' command.\n"
+        )
+        sys.exit(2)
             
     try:
         verify_platform()
@@ -1305,20 +1267,17 @@ def main():
             if workspace_path:
                 session_store.set_workspace(workspace_path)
                 
-            versions = {
-                "copilot": "1.0.59",
-                "claude": "2.1.165",
-                "codex": "0.137.0",
-                "gemini": "0.45.1",
-                "cursor": "1.0.0"
-            }
-            provider_version = versions.get(provider, "1.0.0")
+            bridge_agent_info = (
+                clairvoyance_agent_info(provider)
+                if provider
+                else {"name": "antigravity-acp-bridge", "version": VERSION}
+            )
             resp = {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
                     "protocolVersion": 1,
-                    "agentInfo": {"name": f"agy-shim-{provider}", "version": provider_version},
+                    "agentInfo": bridge_agent_info,
                     "agentCapabilities": {"streaming": True, "loadSession": True}
                 }
             }
@@ -1326,15 +1285,15 @@ def main():
         elif method == "session/new":
             session_id = str(uuid.uuid4())
             session_store.save_session(session_id, None, -1)
-            provider_models = PROVIDER_MODELS.get(provider, PROVIDER_MODELS["cursor"])
             resp = {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
                     "sessionId": session_id,
-                    "models": provider_models
                 }
             }
+            if provider:
+                resp["result"]["models"] = clairvoyance_provider_models(provider)
             write_message(resp)
         elif method == "session/load":
             session_id = params.get("sessionId")

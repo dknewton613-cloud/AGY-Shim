@@ -114,6 +114,7 @@ def run_test_with_framing(use_lsp=False):
         assert resp["id"] == 1, "ID mismatch in initialize response"
         assert "result" in resp, "Missing result in initialize response"
         assert resp["result"]["protocolVersion"] == 1, "Protocol version mismatch"
+        assert resp["result"]["agentInfo"]["name"] == "antigravity-acp-bridge"
         assert resp["result"]["agentCapabilities"]["streaming"] is True, "Streaming capability should be advertised"
         log("Initialize test passed.")
         
@@ -130,6 +131,7 @@ def run_test_with_framing(use_lsp=False):
         assert resp["id"] == 2, "ID mismatch in session/new response"
         session_id = resp["result"]["sessionId"]
         assert session_id, "Missing sessionId in response"
+        assert "models" not in resp["result"], "Neutral ACP mode must not advertise host-specific models"
         log(f"Session created: {session_id}")
         
         # 3. Send session/prompt (turn 1)

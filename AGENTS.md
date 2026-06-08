@@ -14,20 +14,32 @@ This project supports an optional local knowledge graph at `graphify-out/`.
 
 - Latest public release: `v0.2.3`.
 - Active branch: `refactor/v0.3-acp-foundation`.
-- v0.3 goal: separate the host-neutral ACP bridge, Antigravity runtime adapter,
-  and Clairvoyance discovery compatibility without changing current behavior.
+- Product taxonomy: AGY-Shim is an Antigravity ACP Bridge for any ACP harness.
+  Clairvoyance launchers are an optional discovery compatibility layer.
+- v0.3 goal: make that boundary explicit without changing current CV behavior.
 - Public-facing documentation updates are deferred until the internal
   foundation works through Clairvoyance.
 - Detailed plan: `archive/v0.3-project-plan.md`.
 
-## Current Milestone
+## Completed Milestone
 
 **M1 - Foundation and compatibility facade**
 
-- Extract generic ACP framing/workspace helpers from `main.py`.
-- Extract Clairvoyance provider discovery/version/model behavior.
-- Keep the existing launcher command and all v0.2.3 behavior compatible.
-- Required gate: deterministic suite green, then live Clairvoyance smoke test.
+- Direct bridge startup is provider-neutral.
+- Clairvoyance provider discovery/version/model behavior lives under
+  `src/agy_shim/compatibility/clairvoyance.py`.
+- Existing `.cmd` and native `.exe` launcher identities remain compatible.
+- Verification: 34 tests pass; all six wrapper identities return their
+  established versions.
+
+## Current Milestone
+
+**M2 - ACP transport and server boundary**
+
+- Extract stdio framing and serialized writes from `main.py`.
+- Introduce a server composition boundary without moving Antigravity execution
+  logic yet.
+- Keep direct and Clairvoyance-backed ACP behavior identical.
 
 ## Open Risks
 
@@ -41,8 +53,10 @@ This project supports an optional local knowledge graph at `graphify-out/`.
 ## Where We Left Off
 
 - Created `refactor/v0.3-acp-foundation` from released `v0.2.3`.
-- Recruited Ada for architecture analysis and Turing for compatibility review;
-  their outputs will be under `scratch/v0.3/`.
-- Next action: implement M1 after reconciling those reviews with the current
-  source and test contracts.
+- Ada and Turing completed architecture and compatibility reviews under
+  `scratch/v0.3/`.
+- M1 is complete and ready for a live Clairvoyance smoke test.
+- Next action: begin M2 by extracting transport with characterization tests.
+- Last verified baseline: 34 tests passed; six `.cmd` and six `.exe` discovery
+  probes returned expected versions.
 - Last verified baseline: 20 deterministic tests passed for v0.2.3.
