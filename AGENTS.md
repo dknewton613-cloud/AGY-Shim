@@ -21,7 +21,7 @@ This project supports an optional local knowledge graph at `graphify-out/`.
   foundation works through Clairvoyance.
 - Detailed plan: `archive/v0.3-project-plan.md`.
 
-## Completed Milestone
+## Completed Milestones
 
 **M1 - Foundation and compatibility facade**
 
@@ -32,14 +32,22 @@ This project supports an optional local knowledge graph at `graphify-out/`.
 - Verification: 34 tests pass; all six wrapper identities return their
   established versions.
 
-## Current Milestone
-
 **M2 - ACP transport and server boundary**
 
-- Extract stdio framing and serialized writes from `main.py`.
-- Introduce a server composition boundary without moving Antigravity execution
-  logic yet.
-- Keep direct and Clairvoyance-backed ACP behavior identical.
+- ACP stdio framing and serialized writes live under `src/agy_shim/acp/`.
+- The generic JSON-RPC server loop is separate from request dispatch.
+- Malformed sizes and truncated message bodies have focused regression tests.
+- Verification: 40 tests pass.
+
+## Current Milestone
+
+**M2 live gate - Clairvoyance compatibility**
+
+- Restart Clairvoyance while this branch is checked out.
+- Create a new Gemini/AGY-Shim Staff session.
+- Verify authentication, prompt response, workspace, memory, and cancellation.
+- Do not begin the Antigravity runtime move until this compatibility gate
+  passes.
 
 ## Open Risks
 
@@ -55,8 +63,9 @@ This project supports an optional local knowledge graph at `graphify-out/`.
 - Created `refactor/v0.3-acp-foundation` from released `v0.2.3`.
 - Ada and Turing completed architecture and compatibility reviews under
   `scratch/v0.3/`.
-- M1 is complete and ready for a live Clairvoyance smoke test.
-- Next action: begin M2 by extracting transport with characterization tests.
-- Last verified baseline: 34 tests passed; six `.cmd` and six `.exe` discovery
+- M1 and M2 implementation are complete.
+- Next action: run the live Clairvoyance compatibility gate, then begin M3
+  Antigravity runtime extraction.
+- Last verified baseline: 40 tests passed; six `.cmd` and six `.exe` discovery
   probes returned expected versions.
 - Last verified baseline: 20 deterministic tests passed for v0.2.3.

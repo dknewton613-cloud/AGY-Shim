@@ -23,6 +23,8 @@ import re
 from pathlib import Path
 
 try:
+    from agy_shim.acp.server import JsonRpcServer
+    from agy_shim.acp.transport import StdioTransport
     from agy_shim.compatibility.clairvoyance import (
         agent_info as clairvoyance_agent_info,
         extract_provider as extract_clairvoyance_provider,
@@ -32,6 +34,8 @@ try:
     from agy_shim.version import VERSION
 except ModuleNotFoundError:
     # Launchers execute this file directly from a source checkout.
+    from acp.server import JsonRpcServer
+    from acp.transport import StdioTransport
     from compatibility.clairvoyance import (
         agent_info as clairvoyance_agent_info,
         extract_provider as extract_clairvoyance_provider,
@@ -58,8 +62,6 @@ LOG_FILE = os.environ.get(
     os.path.join(PROJECT_ROOT, "logs", "gemini_shim.log"),
 )
 
-# Global stdout lock to prevent interleaved concurrent prints
-stdout_lock = threading.Lock()
 log_lock = threading.Lock()
 
 # Global busy slot tracking for prompt execution
@@ -136,55 +138,17 @@ def log_event(event, **fields):
 
 log_event("shim_started")
 
-# Auto-detect LSP framing vs raw lines
-use_lsp_framing = False
-MAX_MESSAGE_SIZE = 10 * 1024 * 1024
+def transport_error(event, error):
+    log_event(event, error=error_category(error))
 
-def read_message():
-    global use_lsp_framing
-    try:
-        first_line = sys.stdin.buffer.readline()
-        if not first_line:
-            return None
-        
-        stripped = first_line.strip()
-        if stripped.startswith(b"Content-Length:"):
-            use_lsp_framing = True
-            try:
-                content_length = int(stripped.split(b":", 1)[1].strip())
-            except ValueError:
-                raise ValueError("invalid Content-Length")
-            if content_length < 0 or content_length > MAX_MESSAGE_SIZE:
-                raise ValueError("Content-Length outside allowed range")
-            
-            # Read header lines until empty line
-            while True:
-                line = sys.stdin.buffer.readline()
-                if not line or line.strip() == b"":
-                    break
-            
-            # Read body
-            body = sys.stdin.buffer.read(content_length)
-            return json.loads(body.decode('utf-8'))
-        else:
-            return json.loads(stripped.decode('utf-8'))
-    except Exception as e:
-        log_event("message_read_failed", error=error_category(e))
-        return None
+transport = StdioTransport(
+    sys.stdin.buffer,
+    sys.stdout.buffer,
+    on_error=transport_error,
+)
 
-def write_message(msg_dict):
-    global use_lsp_framing
-    try:
-        body = json.dumps(msg_dict)
-        if use_lsp_framing:
-            payload = f"Content-Length: {len(body.encode('utf-8'))}\r\n\r\n{body}"
-        else:
-            payload = f"{body}\n"
-        with stdout_lock:
-            sys.stdout.buffer.write(payload.encode('utf-8'))
-            sys.stdout.buffer.flush()
-    except Exception as e:
-        log_event("message_write_failed", error=error_category(e))
+read_message = transport.read_message
+write_message = transport.write_message
 
 def get_stable_raw_text(raw_text):
     # Returns (stable_raw, unstable_raw)
@@ -1201,8 +1165,164 @@ def handle_cancel(req_id, params):
         "result": {}
     }
 
-def main():
+def dispatch_request(
+    req,
+    send_message,
+    provider,
+    session_store,
+    conversations_dir,
+):
     global prompt_running
+    method = req.get("method")
+    req_id = req.get("id")
+    params = req.get("params", {})
+
+    if method == "session/cancel":
+        response = handle_cancel(req_id, params)
+        return response if req_id is not None else None
+
+    if req_id is None:
+        return None
+
+    log_event("request_received", method=method)
+
+    if method == "initialize":
+        workspace_path = extract_workspace_from_initialize(params)
+        if workspace_path:
+            session_store.set_workspace(workspace_path)
+
+        bridge_agent_info = (
+            clairvoyance_agent_info(provider)
+            if provider
+            else {"name": "antigravity-acp-bridge", "version": VERSION}
+        )
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": bridge_agent_info,
+                "agentCapabilities": {"streaming": True, "loadSession": True},
+            },
+        }
+
+    if method == "session/new":
+        session_id = str(uuid.uuid4())
+        session_store.save_session(session_id, None, -1)
+        response = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": session_id},
+        }
+        if provider:
+            response["result"]["models"] = clairvoyance_provider_models(provider)
+        return response
+
+    if method == "session/load":
+        session_id = params.get("sessionId")
+        session_data = session_store.get_session(session_id) if session_id else None
+        if session_data is not None:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"sessionId": session_id},
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32000,
+                "message": f"unknown sessionId: {session_id}",
+            },
+        }
+
+    if method == "session/prompt":
+        if os.environ.get("AGY_SHIM_ALLOW_BYPASS") != "1":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "message": (
+                        "Error: Safe-mode active. AGY_SHIM_ALLOW_BYPASS=1 "
+                        "is required to run prompts bypassing interactive "
+                        "permission checks."
+                    ),
+                },
+            }
+
+        acquired = False
+        with prompt_lock:
+            if not prompt_running:
+                prompt_running = True
+                acquired = True
+
+        if not acquired:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "message": (
+                        "Error: Agent is busy. Concurrent prompts are not "
+                        "supported."
+                    ),
+                },
+            }
+
+        session_id = params.get("sessionId")
+        if session_id:
+            with cancellation_events_lock:
+                cancellation_events[session_id] = False
+
+        def run_prompt_worker():
+            global prompt_running
+            try:
+                response = handle_prompt(
+                    req_id,
+                    params,
+                    session_store,
+                    conversations_dir,
+                )
+            except Exception as error:
+                log_event("prompt_worker_failed", error=error_category(error))
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32000,
+                        "message": (
+                            "Error: internal error in prompt handler "
+                            f"({error_category(error)})."
+                        ),
+                    },
+                }
+            finally:
+                with prompt_lock:
+                    prompt_running = False
+
+            if response is not None:
+                send_message(response)
+
+        worker = threading.Thread(
+            target=run_prompt_worker,
+            name=f"PromptWorker-{str(session_id)[:8]}",
+            daemon=True,
+        )
+        worker.start()
+        return None
+
+    if method == "session/close":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def main():
     provider, args = extract_clairvoyance_provider(sys.argv[1:])
 
     if provider:
@@ -1238,158 +1358,17 @@ def main():
     session_store = SessionStore()
     user_profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
     conversations_dir = os.path.join(user_profile, ".gemini", "antigravity-cli", "conversations")
-    
-    while True:
-        req = read_message()
-        if req is None:
-            break # EOF
-            
-        method = req.get("method")
-        req_id = req.get("id")
-        params = req.get("params", {})
-        
-        # Intercept session/cancel before checking for null/absent req_id
-        if method == "session/cancel":
-            resp = handle_cancel(req_id, params)
-            if req_id is not None:
-                write_message(resp)
-            continue
-            
-        # If it's any other notification (no id), we skip/ignore
-        if req_id is None:
-            continue
-            
-        log_event("request_received", method=method)
-        
-        if method == "initialize":
-            # Extract workspace path if available and configure local store
-            workspace_path = extract_workspace_from_initialize(params)
-            if workspace_path:
-                session_store.set_workspace(workspace_path)
-                
-            bridge_agent_info = (
-                clairvoyance_agent_info(provider)
-                if provider
-                else {"name": "antigravity-acp-bridge", "version": VERSION}
-            )
-            resp = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": 1,
-                    "agentInfo": bridge_agent_info,
-                    "agentCapabilities": {"streaming": True, "loadSession": True}
-                }
-            }
-            write_message(resp)
-        elif method == "session/new":
-            session_id = str(uuid.uuid4())
-            session_store.save_session(session_id, None, -1)
-            resp = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "sessionId": session_id,
-                }
-            }
-            if provider:
-                resp["result"]["models"] = clairvoyance_provider_models(provider)
-            write_message(resp)
-        elif method == "session/load":
-            session_id = params.get("sessionId")
-            sess_data = session_store.get_session(session_id) if session_id else None
-            if sess_data is not None:
-                resp = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "sessionId": session_id
-                    }
-                }
-            else:
-                resp = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32000, "message": f"unknown sessionId: {session_id}"}
-                }
-            write_message(resp)
-        elif method == "session/prompt":
-            if os.environ.get("AGY_SHIM_ALLOW_BYPASS") != "1":
-                write_message({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {
-                        "code": -32000,
-                        "message": "Error: Safe-mode active. AGY_SHIM_ALLOW_BYPASS=1 is required to run prompts bypassing interactive permission checks."
-                    }
-                })
-                continue
-                
-            acquired = False
-            with prompt_lock:
-                if not prompt_running:
-                    prompt_running = True
-                    acquired = True
-                    
-            if not acquired:
-                write_message({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {
-                        "code": -32000,
-                        "message": "Error: Agent is busy. Concurrent prompts are not supported."
-                    }
-                })
-                continue
-                
-            session_id = params.get("sessionId")
-            if session_id:
-                with cancellation_events_lock:
-                    cancellation_events[session_id] = False
-                    
-            def run_prompt_worker(req_id, params):
-                resp = None
-                try:
-                    resp = handle_prompt(req_id, params, session_store, conversations_dir)
-                except Exception as e:
-                    log_event("prompt_worker_failed", error=error_category(e))
-                    resp = {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32000,
-                            "message": f"Error: internal error in prompt handler ({error_category(e)})."
-                        }
-                    }
-                finally:
-                    with prompt_lock:
-                        global prompt_running
-                        prompt_running = False
-                
-                if resp is not None:
-                    write_message(resp)
-                        
-            t = threading.Thread(
-                target=run_prompt_worker,
-                args=(req_id, params),
-                name=f"PromptWorker-{str(session_id)[:8]}"
-            )
-            t.daemon = True
-            t.start()
-        elif method == "session/close":
-            resp = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {}
-            }
-            write_message(resp)
-        else:
-            resp = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32601, "message": f"Method not found: {method}"}
-            }
-            write_message(resp)
+
+    server = JsonRpcServer(transport)
+    server.run(
+        lambda request, send_message: dispatch_request(
+            request,
+            send_message,
+            provider,
+            session_store,
+            conversations_dir,
+        )
+    )
 
 if __name__ == "__main__":
     main()
