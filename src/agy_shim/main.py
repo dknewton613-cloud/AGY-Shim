@@ -570,7 +570,39 @@ def read_response_from_db(conversations_dir, conversation_id, after_step_idx):
         return None
     finally:
         if conn:
-            conn.close()
+            try:
+                conn.close()
+            except:
+                pass
+
+def get_max_step_idx(conversations_dir, conversation_id):
+    if not conversation_id or not isinstance(conversation_id, str):
+        return -1
+    conversations_root = Path(conversations_dir).resolve()
+    db_path = (conversations_root / f"{conversation_id}.db").resolve()
+    if not os.path.exists(db_path):
+        return -1
+    conn = None
+    try:
+        db_uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True)
+        cursor = conn.cursor()
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='steps';")
+        if not cursor.fetchone():
+            return -1
+        cursor.execute("SELECT MAX(idx) FROM steps")
+        row = cursor.fetchone()
+        if row and row[0] is not None:
+            return row[0]
+    except Exception as e:
+        log_event("get_max_step_idx_failed", error=error_category(e))
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except:
+                pass
+    return -1
 
 # CLI Path Lookup
 def find_agy_path():
@@ -582,6 +614,30 @@ def find_agy_path():
     which_path = shutil.which("agy")
     if which_path:
         return which_path
+        
+    # Windows native shell folders fallback (robust when env is stripped)
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            buf = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
+            # CSIDL_LOCAL_APPDATA = 28
+            ctypes.windll.shell32.SHGetFolderPathW(None, 28, None, 0, buf)
+            local_appdata = buf.value
+            if local_appdata:
+                default_path = os.path.join(local_appdata, "agy", "bin", "agy.exe")
+                if os.path.exists(default_path):
+                    return default_path
+                    
+            # CSIDL_PROFILE = 40
+            ctypes.windll.shell32.SHGetFolderPathW(None, 40, None, 0, buf)
+            user_profile = buf.value
+            if user_profile:
+                default_path = os.path.join(user_profile, "AppData", "Local", "agy", "bin", "agy.exe")
+                if os.path.exists(default_path):
+                    return default_path
+        except:
+            pass
     
     local_app_data = os.environ.get("LOCALAPPDATA")
     if local_app_data:
@@ -606,6 +662,10 @@ def build_child_environment():
         "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMDRIVE",
         "SYSTEMROOT", "TEMP", "TMP", "USERDOMAIN", "USERNAME", "USERPROFILE",
         "WINDIR", "AGY_MOCK_SLOW_DELAY",
+        "CLAIRVOYANCE_RECRUITMENT_SUPERVISOR_STAFF_ID",
+        "CLAIRVOYANCE_RECRUITMENT_INSTANCE_KEY",
+        "CLAIRVOYANCE_BASE_USER_DATA",
+        "CLAIRVOYANCE_RECRUITMENT_TOKEN",
     }
     child_env = {
         key: value
@@ -715,9 +775,17 @@ def poll_db_loop(session_id, conversations_dir, holder, stop_event):
     
     sent_text_raw = ""
     max_idx_seen = initial_last_idx
+    consecutive_mismatches = 0
     
+    def get_common_prefix(s1, s2):
+        min_len = min(len(s1), len(s2))
+        for i in range(min_len):
+            if s1[i] != s2[i]:
+                return s1[:i]
+        return s1[:min_len]
+        
     def check_and_send(is_final=False):
-        nonlocal sent_text_raw, max_idx_seen
+        nonlocal sent_text_raw, max_idx_seen, consecutive_mismatches
         try:
             res = read_response_from_db(conversations_dir, conv_id, initial_last_idx)
             if res:
@@ -730,12 +798,29 @@ def poll_db_loop(session_id, conversations_dir, holder, stop_event):
                     is_final=is_final,
                 )
                 if delta is None:
-                    log_event("response_text_mismatch")
-                    # ACP updates are additive. Re-sending cumulative text
-                    # would duplicate visible output, so wait for a later
-                    # poll that restores the known prefix.
-                    return
-
+                    consecutive_mismatches += 1
+                    log_event("response_text_mismatch", count=consecutive_mismatches)
+                    
+                    if consecutive_mismatches >= 3 or is_final:
+                        stable_raw = text_raw if is_final else get_stable_raw_text(text_raw)[0]
+                        log_event(
+                            "response_text_mismatch_recovered",
+                            session=opaque_id(session_id),
+                            sent_len=len(sent_text_raw),
+                            stable_len=len(stable_raw),
+                        )
+                        sent_text_raw = get_common_prefix(sent_text_raw, stable_raw)
+                        consecutive_mismatches = 0
+                        
+                        delta, next_sent_text_raw = compute_safe_stream_delta(
+                            sent_text_raw,
+                            text_raw,
+                            is_final=is_final,
+                        )
+                    else:
+                        return
+                
+                consecutive_mismatches = 0
                 if delta:
                     log_event(
                         "response_delta_sent",
@@ -920,7 +1005,11 @@ def handle_prompt(req_id, params, session_store, conversations_dir):
         
     conversation_id = sess_data.get("conversation_id")
     last_step_idx = sess_data.get("last_step_idx", -1)
-    
+    if conversation_id:
+        db_max_idx = get_max_step_idx(conversations_dir, conversation_id)
+        if db_max_idx > last_step_idx:
+            last_step_idx = db_max_idx
+            
     prompt_list = params.get("prompt", [])
     prompt_text = "\n".join([p.get("text", "") for p in prompt_list if p.get("type") == "text"])
     prompt_text = prompt_text.strip()
@@ -1009,7 +1098,7 @@ def handle_prompt(req_id, params, session_store, conversations_dir):
                 errors="replace"
             )
         except Exception as e:
-            log_event("subprocess_spawn_failed", error=error_category(e))
+            log_event("subprocess_spawn_failed", error=error_category(e), args=args, cwd=cwd)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
