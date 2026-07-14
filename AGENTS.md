@@ -70,6 +70,10 @@ This project supports an optional local knowledge graph at `graphify-out/`.
 - `main.py` still combines protocol dispatch, session state, Antigravity
   subprocess execution, database polling, and host compatibility.
 - ACP interoperability beyond Clairvoyance is not yet proven.
+- Current live Clairvoyance evidence is still Gemini-based, but Clairvoyance no
+  longer surfaces Gemini as a selectable provider in the current user flow.
+  Copilot wrapper behavior now needs dated live-host validation before any new
+  compatibility claim or refactor safety assumption is made.
 - Antigravity streaming relies on undocumented CLI and SQLite/protobuf details.
 - Existing local untracked wrapper backups and `scratch/` artifacts must not be
   committed or removed.
@@ -80,7 +84,11 @@ This project supports an optional local knowledge graph at `graphify-out/`.
 - Ada and Turing completed architecture and compatibility reviews under
   `scratch/v0.3/`.
 - M1 and M2 are complete, hardened, and live-validated through Clairvoyance.
-- Next action: begin M3 Antigravity runtime extraction.
+- Clairvoyance no longer exposes Gemini as a selectable provider, so the latest
+  local reinstall switched to the Copilot wrapper for live-host verification.
+- Next action: run the documented fresh-agent and Staff smoke tests against the
+  Copilot wrapper, record dated evidence, and then decide whether AGY-Shim
+  needs compatibility updates before continuing M3 runtime extraction.
 - Last verified baseline: 43 tests passed; six `.cmd` and six `.exe` discovery
   probes returned expected versions.
 - Last verified baseline: 20 deterministic tests passed for v0.2.3.
