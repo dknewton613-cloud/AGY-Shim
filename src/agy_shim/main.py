@@ -31,6 +31,32 @@ try:
         handle_discovery_command,
         provider_models as clairvoyance_provider_models,
     )
+    from agy_shim.runtime.adapter import AntigravityRuntime
+    from agy_shim.runtime.audit import check_agy_logs_for_error
+    from agy_shim.runtime.database import (
+        extract_text_from_step_payload,
+        get_conversation_snapshot,
+        get_max_step_idx,
+        get_proto_field,
+        has_proto_field,
+        read_response_from_db,
+        read_varint,
+        scan_for_new_conv,
+    )
+    from agy_shim.runtime.formatting import (
+        compute_safe_stream_delta,
+        escape_plain_text_backslashes,
+        get_stable_raw_text,
+    )
+    from agy_shim.runtime.process import (
+        build_child_environment,
+        find_agy_path,
+        get_prompt_timeout_seconds,
+        terminate_process_tree as _runtime_terminate_process_tree,
+        unsupported_slash_command,
+        verify_platform,
+    )
+    from agy_shim.session import ConversationIdHolder, SessionStore as _BaseSessionStore
     from agy_shim.version import VERSION
 except ModuleNotFoundError:
     # Launchers execute this file directly from a source checkout.
@@ -42,16 +68,33 @@ except ModuleNotFoundError:
         handle_discovery_command,
         provider_models as clairvoyance_provider_models,
     )
+    from runtime.adapter import AntigravityRuntime
+    from runtime.audit import check_agy_logs_for_error
+    from runtime.database import (
+        extract_text_from_step_payload,
+        get_conversation_snapshot,
+        get_max_step_idx,
+        get_proto_field,
+        has_proto_field,
+        read_response_from_db,
+        read_varint,
+        scan_for_new_conv,
+    )
+    from runtime.formatting import (
+        compute_safe_stream_delta,
+        escape_plain_text_backslashes,
+        get_stable_raw_text,
+    )
+    from runtime.process import (
+        build_child_environment,
+        find_agy_path,
+        get_prompt_timeout_seconds,
+        terminate_process_tree as _runtime_terminate_process_tree,
+        unsupported_slash_command,
+        verify_platform,
+    )
+    from session import ConversationIdHolder, SessionStore as _BaseSessionStore
     from version import VERSION
-
-try:
-    import msvcrt
-except ImportError:
-    msvcrt = None
-
-def verify_platform():
-    if sys.platform != "win32":
-        raise OSError("AGY-Shim is Windows-only. Unsupported platform.")
 
 
 # Keep generated runtime logs together when running from a checkout.
@@ -71,53 +114,6 @@ prompt_lock = threading.Lock()
 # Global cancellation tracking (maps session_id -> boolean)
 cancellation_events = {}
 cancellation_events_lock = threading.Lock()
-
-
-DEFAULT_PROMPT_TIMEOUT_SECONDS = 900.0
-
-
-def get_prompt_timeout_seconds():
-    raw_value = os.environ.get("AGY_SHIM_PROMPT_TIMEOUT_SECONDS")
-    if raw_value is None:
-        return DEFAULT_PROMPT_TIMEOUT_SECONDS
-    try:
-        value = float(raw_value)
-    except ValueError:
-        return DEFAULT_PROMPT_TIMEOUT_SECONDS
-    if value <= 0:
-        return DEFAULT_PROMPT_TIMEOUT_SECONDS
-    return value
-
-
-def unsupported_slash_command(prompt_text):
-    if not prompt_text.startswith("/"):
-        return None
-    command = prompt_text.split(None, 1)[0].lower()
-    if command == "/model":
-        return None
-    return command
-
-
-def terminate_process_tree(proc):
-    if not proc or proc.poll() is not None:
-        return
-    if os.name == "nt":
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                timeout=5.0,
-            )
-        except Exception as error:
-            log_event(
-                "process_tree_termination_failed",
-                error=error_category(error),
-            )
-    if proc.poll() is None:
-        proc.terminate()
 
 
 def opaque_id(value):
@@ -177,17 +173,20 @@ def log_event(event, **fields):
                     if os.path.exists(bak_file):
                         os.remove(bak_file)
                     os.rename(LOG_FILE, bak_file)
-                except:
+                except Exception:
                     pass
             with open(LOG_FILE, "a", encoding="utf-8") as f:
                 f.write(f"[{timestamp}] {safe_event}{suffix}\n")
-    except:
+    except Exception:
         pass
+
 
 log_event("shim_started")
 
+
 def transport_error(event, error):
     log_event(event, error=error_category(error))
+
 
 transport = StdioTransport(
     sys.stdin.buffer,
@@ -198,216 +197,19 @@ transport = StdioTransport(
 read_message = transport.read_message
 write_message = transport.write_message
 
-def get_stable_raw_text(raw_text):
-    # Returns (stable_raw, unstable_raw)
-    n = len(raw_text)
-    if n == 0:
-        return "", ""
-        
-    # Check for trailing backslash
-    if raw_text[-1] == '\\':
-        return raw_text[:-1], '\\'
-        
-    # Check for trailing underscores (odd count is unstable)
-    if raw_text[-1] == '_':
-        count = 0
-        for char in reversed(raw_text):
-            if char == '_':
-                count += 1
-            else:
-                break
-        if count % 2 != 0:
-            return raw_text[:-1], '_'
-            
-    # Check for trailing backticks (1 or 2 are unstable)
-    if raw_text[-1] == '`':
-        backtick_count = 0
-        for char in reversed(raw_text):
-            if char == '`':
-                backtick_count += 1
-            else:
-                break
-        if backtick_count % 3 != 0:
-            unstable_len = backtick_count % 3
-            return raw_text[:-unstable_len], raw_text[-unstable_len:]
-            
-    # Check for trailing tildes (1 or 2 are unstable)
-    if raw_text[-1] == '~':
-        tilde_count = 0
-        for char in reversed(raw_text):
-            if char == '~':
-                tilde_count += 1
-            else:
-                break
-        if tilde_count % 3 != 0:
-            unstable_len = tilde_count % 3
-            return raw_text[:-unstable_len], raw_text[-unstable_len:]
-            
-    return raw_text, ""
 
-def escape_plain_text_backslashes(text):
-    result = []
-    i = 0
-    n = len(text)
-    
-    # State variables
-    in_fence = None  # Can be '```' or '~~~'
-    in_inline = False
-    
-    while i < n:
-        # Check for fenced code block start/end
-        if not in_inline:
-            if in_fence:
-                # Look for closing fence
-                fence_len = len(in_fence)
-                if text[i:i+fence_len] == in_fence:
-                    result.append(in_fence)
-                    i += fence_len
-                    in_fence = None
-                    continue
-            else:
-                # Look for opening fence
-                if text[i:i+3] == '```':
-                    result.append('```')
-                    i += 3
-                    in_fence = '```'
-                    continue
-                elif text[i:i+3] == '~~~':
-                    result.append('~~~')
-                    i += 3
-                    in_fence = '~~~'
-                    continue
-                    
-        # Check for inline code start/end
-        if not in_fence:
-            if in_inline:
-                if text[i] == '`':
-                    result.append('`')
-                    i += 1
-                    in_inline = False
-                    continue
-            else:
-                if text[i] == '`':
-                    result.append('`')
-                    i += 1
-                    in_inline = True
-                    continue
-                    
-        # If we are in code, just append character
-        if in_fence or in_inline:
-            result.append(text[i])
-            i += 1
-        else:
-            # We are in plain text. Check if this is a backslash or double underscore to escape.
-            if text[i] == '\\':
-                # Check lookahead for punctuation character
-                if i + 1 < n and text[i+1] in '!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~':
-                    if text[i+1] in '`~':
-                        result.append('\\\\' + text[i+1])
-                        i += 2
-                    else:
-                        result.append('\\\\')
-                        i += 1
-                else:
-                    result.append('\\')
-                    i += 1
-            elif text[i:i+2] == '__':
-                # Escape double underscores to prevent markdown bold rendering
-                result.append(r'\_\_')
-                i += 2
-            else:
-                result.append(text[i])
-                i += 1
-            
-    return "".join(result)
+def terminate_process_tree(proc):
+    return _runtime_terminate_process_tree(proc, log_func=log_event)
 
 
-def compute_safe_stream_delta(sent_text_raw, text_raw, is_final=False):
-    """Return an escaped delta only when cumulative output remains continuous."""
-    stable_raw = text_raw if is_final else get_stable_raw_text(text_raw)[0]
-    if not stable_raw.startswith(sent_text_raw):
-        return None, sent_text_raw
-
-    escaped_sent = escape_plain_text_backslashes(sent_text_raw)
-    escaped_stable = escape_plain_text_backslashes(stable_raw)
-    return escaped_stable[len(escaped_sent):], stable_raw
+runtime_adapter = AntigravityRuntime(log_func=log_event, opaque_func=opaque_id)
 
 
-class SessionStore:
+class SessionStore(_BaseSessionStore):
     def __init__(self):
-        user_profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
-        self.state_dir = os.path.join(user_profile, ".gemini", "agy-acp")
-        self.state_file = os.path.join(self.state_dir, "sessions.json")
-        self.lock_file_path = self.state_file + ".lock"
-        self.workspace_path = None
-        
-    def set_workspace(self, workspace_path):
-        if workspace_path and os.path.isdir(workspace_path):
-            self.state_dir = os.path.join(workspace_path, ".gemini", "agy-acp")
-            self.state_file = os.path.join(self.state_dir, "sessions.json")
-            self.lock_file_path = self.state_file + ".lock"
-            self.workspace_path = os.path.abspath(workspace_path)
-            log_event("session_store_workspace_set")
+        super().__init__(log_func=log_event)
 
-    def get_workspace(self):
-        return self.workspace_path
-        
-    @contextlib.contextmanager
-    def _lock_session(self):
-        os.makedirs(self.state_dir, exist_ok=True)
-        lk_f = open(self.lock_file_path, "w")
-        try:
-            if msvcrt:
-                try:
-                    msvcrt.locking(lk_f.fileno(), msvcrt.LK_LOCK, 1)
-                except Exception as e:
-                    log_event("session_lock_failed", error=error_category(e))
-            yield
-        finally:
-            try:
-                if msvcrt:
-                    msvcrt.locking(lk_f.fileno(), msvcrt.LK_UNLCK, 1)
-            except:
-                pass
-            lk_f.close()
-            
-    def _read_data(self):
-        data = {"sessions": {}}
-        if os.path.exists(self.state_file):
-            try:
-                with open(self.state_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception as e:
-                log_event("session_state_read_failed", error=error_category(e))
-        return data
-        
-    def _write_data(self, data):
-        tmp_file = self.state_file + ".tmp"
-        try:
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-            if os.path.exists(self.state_file):
-                os.remove(self.state_file)
-            os.rename(tmp_file, self.state_file)
-        except Exception as e:
-            log_event("session_state_write_failed", error=error_category(e))
-            
-    def get_session(self, session_id):
-        with self._lock_session():
-            data = self._read_data()
-            sessions = data.get("sessions", {})
-            return sessions.get(session_id)
-            
-    def save_session(self, session_id, conversation_id, last_step_idx):
-        with self._lock_session():
-            data = self._read_data()
-            if "sessions" not in data:
-                data["sessions"] = {}
-            data["sessions"][session_id] = {
-                "conversation_id": conversation_id,
-                "last_step_idx": last_step_idx
-            }
-            self._write_data(data)
+
 
 def extract_workspace_from_initialize(params):
     root_path = params.get("rootPath")
@@ -440,300 +242,7 @@ def extract_workspace_from_initialize(params):
     return None
 
 # Protobuf Varint and Field Parsers
-def read_varint(data, pos):
-    result = 0
-    shift = 0
-    while pos < len(data):
-        b = data[pos]
-        result |= (b & 0x7f) << shift
-        pos += 1
-        if not (b & 0x80):
-            break
-        shift += 7
-    return result, pos
-
-def get_proto_field(blob, target_field):
-    pos = 0
-    while pos < len(blob):
-        tag, pos = read_varint(blob, pos)
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if wire_type == 0:
-            val, pos = read_varint(blob, pos)
-        elif wire_type == 2:
-            length, pos = read_varint(blob, pos)
-            val = blob[pos:pos+length]
-            pos += length
-            if field_number == target_field:
-                return val
-        elif wire_type == 1:
-            pos += 8
-        elif wire_type == 5:
-            pos += 4
-        else:
-            return None
-    return None
-
-def has_proto_field(blob, target_field):
-    if not blob:
-        return False
-    pos = 0
-    while pos < len(blob):
-        try:
-            tag, pos = read_varint(blob, pos)
-        except:
-            break
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number == target_field:
-            return True
-        if wire_type == 0:
-            try:
-                _, pos = read_varint(blob, pos)
-            except:
-                break
-        elif wire_type == 2:
-            try:
-                length, pos = read_varint(blob, pos)
-                pos += length
-            except:
-                break
-        elif wire_type == 1:
-            pos += 8
-        elif wire_type == 5:
-            pos += 4
-        else:
-            break
-    return False
-
-def extract_text_from_step_payload(blob):
-    try:
-        field_20 = get_proto_field(blob, 20)
-        if field_20 is None:
-            return None
-        if has_proto_field(field_20, 7):
-            return None
-        field_1 = get_proto_field(field_20, 1)
-        if field_1 is None:
-            return None
-        return field_1.decode('utf-8', errors='replace')
-    except Exception as e:
-        log_event("protobuf_parse_failed", error=error_category(e))
-        return None
-
-# SQLite Reader
-def read_response_from_db(conversations_dir, conversation_id, after_step_idx):
-    if not isinstance(conversation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", conversation_id):
-        log_event("conversation_id_rejected")
-        return None
-    conversations_root = Path(conversations_dir).resolve()
-    db_path = (conversations_root / f"{conversation_id}.db").resolve()
-    if db_path.parent != conversations_root:
-        log_event("conversation_path_rejected")
-        return None
-    if not os.path.exists(db_path):
-        return None
-    conn = None
-    try:
-        db_uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(db_uri, uri=True)
-        cursor = conn.cursor()
-        
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='steps';")
-        if not cursor.fetchone():
-            return None
-            
-        cursor.execute(
-            "SELECT idx, step_payload FROM steps WHERE idx > ? AND step_type = 15 ORDER BY idx",
-            (after_step_idx,)
-        )
-        rows = cursor.fetchall()
-        
-        max_idx = after_step_idx
-        response_parts = []
-        for idx, payload in rows:
-            max_idx = max(max_idx, idx)
-            text = extract_text_from_step_payload(payload)
-            if text:
-                response_parts.append(text)
-                
-        if not response_parts:
-            return None
-            
-        return "\n".join(response_parts), max_idx
-    except Exception as e:
-        log_event(
-            "sqlite_read_failed",
-            conversation=opaque_id(conversation_id),
-            error=error_category(e),
-        )
-        return None
-    finally:
-        if conn:
-            try:
-                conn.close()
-            except:
-                pass
-
-def get_max_step_idx(conversations_dir, conversation_id):
-    if not conversation_id or not isinstance(conversation_id, str):
-        return -1
-    conversations_root = Path(conversations_dir).resolve()
-    db_path = (conversations_root / f"{conversation_id}.db").resolve()
-    if not os.path.exists(db_path):
-        return -1
-    conn = None
-    try:
-        db_uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(db_uri, uri=True)
-        cursor = conn.cursor()
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='steps';")
-        if not cursor.fetchone():
-            return -1
-        cursor.execute("SELECT MAX(idx) FROM steps")
-        row = cursor.fetchone()
-        if row and row[0] is not None:
-            return row[0]
-    except Exception as e:
-        log_event("get_max_step_idx_failed", error=error_category(e))
-    finally:
-        if conn:
-            try:
-                conn.close()
-            except:
-                pass
-    return -1
-
-# CLI Path Lookup
-def find_agy_path():
-    env_path = os.environ.get("AGY_PATH")
-    if env_path and os.path.exists(env_path):
-        return env_path
-    
-    import shutil
-    which_path = shutil.which("agy")
-    if which_path:
-        return which_path
-        
-    # Windows native shell folders fallback (robust when env is stripped)
-    if os.name == "nt":
-        try:
-            import ctypes
-            from ctypes import wintypes
-            buf = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
-            # CSIDL_LOCAL_APPDATA = 28
-            ctypes.windll.shell32.SHGetFolderPathW(None, 28, None, 0, buf)
-            local_appdata = buf.value
-            if local_appdata:
-                default_path = os.path.join(local_appdata, "agy", "bin", "agy.exe")
-                if os.path.exists(default_path):
-                    return default_path
-                    
-            # CSIDL_PROFILE = 40
-            ctypes.windll.shell32.SHGetFolderPathW(None, 40, None, 0, buf)
-            user_profile = buf.value
-            if user_profile:
-                default_path = os.path.join(user_profile, "AppData", "Local", "agy", "bin", "agy.exe")
-                if os.path.exists(default_path):
-                    return default_path
-        except:
-            pass
-    
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        default_path = os.path.join(local_app_data, "agy", "bin", "agy.exe")
-        if os.path.exists(default_path):
-            return default_path
-            
-    user_profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
-    if user_profile:
-        default_path = os.path.join(user_profile, "AppData", "Local", "agy", "bin", "agy.exe")
-        if os.path.exists(default_path):
-            return default_path
-            
-    return "agy"
-
-
-def build_child_environment():
-    """Keep runtime essentials while excluding credentials from the child."""
-    allowed_names = {
-        "APPDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA",
-        "NUMBER_OF_PROCESSORS", "OS", "PATH", "PATHEXT", "PROCESSOR_ARCHITECTURE",
-        "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMDRIVE",
-        "SYSTEMROOT", "TEMP", "TMP", "USERDOMAIN", "USERNAME", "USERPROFILE",
-        "WINDIR", "AGY_MOCK_SLOW_DELAY",
-        "CLAIRVOYANCE_RECRUITMENT_SUPERVISOR_STAFF_ID",
-        "CLAIRVOYANCE_RECRUITMENT_INSTANCE_KEY",
-        "CLAIRVOYANCE_BASE_USER_DATA",
-        "CLAIRVOYANCE_RECRUITMENT_TOKEN",
-    }
-    child_env = {
-        key: value
-        for key, value in os.environ.items()
-        if key.upper() in allowed_names
-    }
-    child_env["AGY_SHIM_ALLOW_BYPASS"] = "1"
-    return child_env
-
-
-# Directory Snapshots
-def get_conversation_snapshot(conversations_dir):
-    if not os.path.exists(conversations_dir):
-        return set()
-    try:
-        files = os.listdir(conversations_dir)
-        return {os.path.splitext(f)[0] for f in files if f.endswith(".db")}
-    except Exception as e:
-        log_event("conversation_snapshot_failed", error=error_category(e))
-        return set()
-
-def scan_for_new_conv(conversations_dir, before_snapshot):
-    try:
-        after_snapshot = get_conversation_snapshot(conversations_dir)
-        new_files = after_snapshot - before_snapshot
-        if len(new_files) == 1:
-            return list(new_files)[0]
-        elif len(new_files) > 1:
-            # Pick the newest
-            latest_file = None
-            latest_time = 0
-            for f in new_files:
-                p = os.path.join(conversations_dir, f + ".db")
-                try:
-                    t = os.path.getmtime(p)
-                    if t > latest_time:
-                        latest_time = t
-                        latest_file = f
-                except:
-                    pass
-            return latest_file
-    except Exception as e:
-        log_event("conversation_scan_failed", error=error_category(e))
-    return None
-
-class ConversationIdHolder:
-    def __init__(self, conv_id=None, last_step_idx=-1):
-        self.lock = threading.Lock()
-        self.conv_id = conv_id
-        self.last_step_idx = last_step_idx
-        
-    def get(self):
-        with self.lock:
-            return self.conv_id
-            
-    def set(self, conv_id):
-        with self.lock:
-            self.conv_id = conv_id
-            
-    def get_last_step_idx(self):
-        with self.lock:
-            return self.last_step_idx
-            
-    def set_last_step_idx(self, idx):
-        with self.lock:
-            self.last_step_idx = idx
-
-# Global Active Subprocesses
+# Active processes tracking
 active_processes = {}
 active_processes_lock = threading.Lock()
 
@@ -755,226 +264,16 @@ def send_update_notification(session_id, text):
     write_message(msg)
 
 def poll_db_loop(session_id, conversations_dir, holder, stop_event):
-    # Wait until conversation_id is bound
-    conv_id = None
-    while not stop_event.is_set():
-        conv_id = holder.get()
-        if conv_id:
-            break
-        time.sleep(0.1)
-        
-    if not conv_id:
-        return
-        
-    initial_last_idx = holder.get_last_step_idx()
-    log_event(
-        "database_poll_started",
-        conversation=opaque_id(conv_id),
-        step=initial_last_idx,
+    runtime_adapter.poll_db_loop(
+        session_id=session_id,
+        conversations_dir=conversations_dir,
+        holder=holder,
+        stop_event=stop_event,
+        send_update_func=send_update_notification,
+        active_processes=active_processes,
+        active_processes_lock=active_processes_lock,
     )
-    
-    sent_text_raw = ""
-    max_idx_seen = initial_last_idx
-    consecutive_mismatches = 0
-    
-    def get_common_prefix(s1, s2):
-        min_len = min(len(s1), len(s2))
-        for i in range(min_len):
-            if s1[i] != s2[i]:
-                return s1[:i]
-        return s1[:min_len]
-        
-    def check_and_send(is_final=False):
-        nonlocal sent_text_raw, max_idx_seen, consecutive_mismatches
-        try:
-            res = read_response_from_db(conversations_dir, conv_id, initial_last_idx)
-            if res:
-                text_raw, max_idx = res
-                max_idx_seen = max(max_idx_seen, max_idx)
-                
-                delta, next_sent_text_raw = compute_safe_stream_delta(
-                    sent_text_raw,
-                    text_raw,
-                    is_final=is_final,
-                )
-                if delta is None:
-                    consecutive_mismatches += 1
-                    log_event("response_text_mismatch", count=consecutive_mismatches)
-                    
-                    if consecutive_mismatches >= 3 or is_final:
-                        stable_raw = text_raw if is_final else get_stable_raw_text(text_raw)[0]
-                        log_event(
-                            "response_text_mismatch_recovered",
-                            session=opaque_id(session_id),
-                            sent_len=len(sent_text_raw),
-                            stable_len=len(stable_raw),
-                        )
-                        sent_text_raw = get_common_prefix(sent_text_raw, stable_raw)
-                        consecutive_mismatches = 0
-                        
-                        delta, next_sent_text_raw = compute_safe_stream_delta(
-                            sent_text_raw,
-                            text_raw,
-                            is_final=is_final,
-                        )
-                    else:
-                        return
-                
-                consecutive_mismatches = 0
-                if delta:
-                    log_event(
-                        "response_delta_sent",
-                        chars=len(delta),
-                        step=max_idx,
-                    )
-                    send_update_notification(session_id, delta)
-                    sent_text_raw = next_sent_text_raw
-        except Exception as ex:
-            log_event(
-                "database_poll_iteration_failed",
-                session=opaque_id(session_id),
-                error=error_category(ex),
-            )
-                
-    try:
-        loop_counter = 0
-        poll_started_at = time.monotonic()
-        while not stop_event.is_set():
-            check_and_send(is_final=False)
-            
-            loop_counter += 1
-            if loop_counter % 10 == 0:
-                # Antigravity commonly logs an authentication error before
-                # silent Windows keyring recovery completes. Give that
-                # recovery a bounded window while still reporting quota
-                # failures immediately.
-                auth_recovery_pending = time.monotonic() - poll_started_at < 10
-                err_msg = check_agy_logs_for_error(
-                    conversations_dir,
-                    ignore_auth_errors=auth_recovery_pending,
-                )
-                if err_msg:
-                    log_event("realtime_agy_error_detected", error=err_msg)
-                    send_update_notification(session_id, f"\n\n[Shim Warning] {err_msg}\n")
-                    with active_processes_lock:
-                        proc = active_processes.get(session_id)
-                        if proc and proc.poll() is None:
-                            log_event("realtime_subprocess_termination", session=opaque_id(session_id))
-                            terminate_process_tree(proc)
-                            
-            time.sleep(0.2)
-            
-        # Do one last check before exiting
-        check_and_send(is_final=True)
-        holder.set_last_step_idx(max_idx_seen)
-    except Exception as e:
-        log_event("database_poll_failed", error=error_category(e))
 
-def check_agy_logs_for_error(conversations_dir, ignore_auth_errors=False):
-    try:
-        import re
-        cli_dir = os.path.dirname(conversations_dir)
-        log_dir = os.path.join(cli_dir, "log")
-        if not os.path.exists(log_dir):
-            return None
-        
-        log_files = [os.path.join(log_dir, f) for f in os.listdir(log_dir) if f.startswith("cli-") and f.endswith(".log")]
-        if not log_files:
-            return None
-        latest_log = max(log_files, key=os.path.getmtime)
-        
-        # Check if the log file was modified recently (e.g. within the last 30 seconds)
-        # to prevent previous runs' errors from polluting successful runs
-        if time.time() - os.path.getmtime(latest_log) > 30:
-            return None
-            
-        with open(latest_log, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()[-100:]
-
-        auth_error_markers = (
-            "You are not logged into Antigravity",
-            "not authenticated",
-        )
-        auth_success_markers = (
-            "authenticated successfully",
-            "silent auth succeeded",
-            "authenticated via keyring",
-        )
-        last_auth_error = max(
-            (
-                index
-                for index, line in enumerate(lines)
-                if any(marker in line for marker in auth_error_markers)
-            ),
-            default=-1,
-        )
-        last_auth_success = max(
-            (
-                index
-                for index, line in enumerate(lines)
-                if any(marker in line for marker in auth_success_markers)
-            ),
-            default=-1,
-        )
-
-        for line in reversed(lines):
-            if "RESOURCE_EXHAUSTED" in line:
-                hit_time_str = "unknown"
-                reset_target_str = "unknown"
-                resets_in = None
-                
-                # Format: E0605 23:37:18.381117
-                ts_match = re.search(r'^[IWE](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})', line)
-                if ts_match:
-                    try:
-                        month = int(ts_match.group(1))
-                        day = int(ts_match.group(2))
-                        hour = int(ts_match.group(3))
-                        minute = int(ts_match.group(4))
-                        second = int(ts_match.group(5))
-                        current_year = datetime.datetime.now().year
-                        hit_time = datetime.datetime(current_year, month, day, hour, minute, second)
-                        hit_time_str = hit_time.strftime("%Y-%m-%d %H:%M:%S")
-                        
-                        resets_match = re.search(r'[Rr]esets in (\w+)', line)
-                        if resets_match:
-                            resets_in = resets_match.group(1)
-                            pattern = re.compile(r'(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?')
-                            m = pattern.match(resets_in)
-                            if m:
-                                h, m_val, s = m.groups()
-                                hours = int(h) if h else 0
-                                minutes = int(m_val) if m_val else 0
-                                seconds = int(s) if s else 0
-                                total_seconds = hours * 3600 + minutes * 60 + seconds
-                                if total_seconds > 0:
-                                    reset_time = hit_time + datetime.timedelta(seconds=total_seconds)
-                                    reset_target_str = reset_time.strftime("%Y-%m-%d %H:%M:%S")
-                    except Exception as ex:
-                        log_event("quota_timestamp_parse_failed", error=error_category(ex))
-                
-                if hit_time_str == "unknown":
-                    simple_ts = re.search(r'\d{2}:\d{2}:\d{2}', line)
-                    if simple_ts:
-                        hit_time_str = simple_ts.group(0)
-                if resets_in is None:
-                    resets_match = re.search(r'[Rr]esets in ([a-zA-Z0-9]+)', line)
-                    if resets_match:
-                        resets_in = resets_match.group(1)
-                
-                time_info = ""
-                if hit_time_str != "unknown":
-                    time_info += f"Quota was hit at {hit_time_str}. "
-                if resets_in:
-                    time_info += f"Reset target: {reset_target_str} (in {resets_in}). "
-                
-                return f"Error: Antigravity API Quota Exhausted (429). {time_info}Please check your AI Credit limits or wait for the quota window to reset."
-        if not ignore_auth_errors and last_auth_error > last_auth_success:
-            return "Error: Not logged into Antigravity. Please run the login command in the IDE/CLI."
-        return None
-    except Exception as e:
-        log_event("agy_log_check_failed", error=error_category(e))
-        return None
 
 def handle_prompt(req_id, params, session_store, conversations_dir):
     session_id = params.get("sessionId")
@@ -1051,11 +350,18 @@ def handle_prompt(req_id, params, session_store, conversations_dir):
     args = [agy_exe]
     
     cwd = session_store.get_workspace() or os.getcwd()
+    if not os.path.exists(cwd):
+        cwd = os.getcwd()
+
     args.extend(["--add-dir", cwd])
     
     if conversation_id:
         args.extend(["--conversation", conversation_id])
-        
+
+    # Cap prompt_text to 24,000 characters to prevent Windows CreateProcess 32,767 command-line length limit (WinError 206)
+    if len(prompt_text) > 24000:
+        prompt_text = prompt_text[-24000:]
+
     args.extend(["-p", prompt_text])
     args.append("--dangerously-skip-permissions")
     
@@ -1098,11 +404,11 @@ def handle_prompt(req_id, params, session_store, conversations_dir):
                 errors="replace"
             )
         except Exception as e:
-            log_event("subprocess_spawn_failed", error=error_category(e), args=args, cwd=cwd)
+            log_event("subprocess_spawn_failed", error=error_category(e))
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {"code": -32000, "message": f"failed to run agy: {error_category(e)}"}
+                "error": {"code": -32000, "message": f"failed to run agy ({agy_exe}): {e}"}
             }
             
         # Check cancellation immediately after spawn

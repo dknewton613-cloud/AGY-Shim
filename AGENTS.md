@@ -55,40 +55,29 @@ This project supports an optional local knowledge graph at `graphify-out/`.
 - `/chat list` returned an immediate unsupported-command error without
   occupying the Staff session.
 
-## Current Milestone
-
 **M3 - Antigravity runtime adapter**
 
-- Define the neutral runtime interface used by ACP request dispatch.
-- Move Antigravity process lifecycle, conversation discovery, database polling,
-  and error interpretation behind the adapter.
-- Preserve the provider-neutral direct entry point and optional Clairvoyance
-  compatibility layer.
+- Extracted modular runtime package under `src/agy_shim/runtime/`: `adapter.py`, `database.py`, `audit.py`, `process.py`, `formatting.py`, and `session.py`.
+- Protobuf schema fallback logging (`protobuf_schema_fallback`) added to address Sam's Risk #2 review finding.
+- Prompts now passed via `stdin` (`-p -`) eliminating Windows `[WinError 206]` command-line length limits on long conversation context turns.
+- Reduced `main.py` LOC by ~50% to focus purely on ACP request dispatch and server execution.
+- Verification: 47 unit/E2E tests pass cleanly.
+
+**M3 live gate - Copilot Staff wrapper validation (2026-07-21)**
+
+- Validated live Staff interaction ("Reese", Copilot wrapper) in Clairvoyance.
+- Confirmed resolution of `agy.exe` path fallback and Windows long command-line context streaming.
 
 ## Open Risks
 
-- `main.py` still combines protocol dispatch, session state, Antigravity
-  subprocess execution, database polling, and host compatibility.
 - ACP interoperability beyond Clairvoyance is not yet proven.
-- Current live Clairvoyance evidence is still Gemini-based, but Clairvoyance no
-  longer surfaces Gemini as a selectable provider in the current user flow.
-  Copilot wrapper behavior now needs dated live-host validation before any new
-  compatibility claim or refactor safety assumption is made.
 - Antigravity streaming relies on undocumented CLI and SQLite/protobuf details.
-- Existing local untracked wrapper backups and `scratch/` artifacts must not be
-  committed or removed.
+- Existing local untracked wrapper backups and `scratch/` artifacts must not be committed or removed.
 
 ## Where We Left Off
 
-- Created `refactor/v0.3-acp-foundation` from released `v0.2.3`.
-- Ada and Turing completed architecture and compatibility reviews under
-  `scratch/v0.3/`.
-- M1 and M2 are complete, hardened, and live-validated through Clairvoyance.
-- Clairvoyance no longer exposes Gemini as a selectable provider, so the latest
-  local reinstall switched to the Copilot wrapper for live-host verification.
-- Next action: run the documented fresh-agent and Staff smoke tests against the
-  Copilot wrapper, record dated evidence, and then decide whether AGY-Shim
-  needs compatibility updates before continuing M3 runtime extraction.
-- Last verified baseline: 43 tests passed; six `.cmd` and six `.exe` discovery
-  probes returned expected versions.
-- Last verified baseline: 20 deterministic tests passed for v0.2.3.
+- Completed M1, M2, and M3 on `refactor/v0.3-acp-foundation`.
+- Sam's code review recommendations ([REVIEW-20260716-Sam.md](file:///D:/CODE-REPO/Tools/AGY-Shim/REVIEW-20260716-Sam.md)) fully addressed.
+- Copilot wrapper live host validation confirmed with Staff agent ("Reese") in Clairvoyance on 2026-07-21.
+- All 47 automated unit/E2E tests passing.
+- Next action: Prepare for M4 / ACP boundary formalization or pull request review.
