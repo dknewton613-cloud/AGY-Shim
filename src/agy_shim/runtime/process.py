@@ -35,25 +35,36 @@ def unsupported_slash_command(prompt_text):
 
 
 def inject_peer_messaging_guidance(prompt_text):
-    """Detect peer staff messages or completion notices and inject routing guidance."""
+    """Detect peer staff messages or formulation requests and inject routing guidance."""
     if not prompt_text:
         return prompt_text
+
+    # In-chat formulation requests (e.g. "Asked @Name", "Formulate a question for @Name")
+    if "Formulate a question for @" in prompt_text or "Asked @" in prompt_text:
+        guidance = (
+            "\n\n[SYSTEM INSTRUCTION: You are formulating an in-chat message for another Staff member. "
+            "Output ONLY the plain-text question or message to be routed—do NOT invoke peer_tools or write preambles. "
+            "The app runtime will intercept your plain text output and route it via IPC.]"
+        )
+        if "[SYSTEM INSTRUCTION: You are formulating an in-chat message" not in prompt_text:
+            return prompt_text + guidance
+
+    # Recruited terminal peer messaging or completion notices
     peer_triggers = [
         "Peer message from @",
         "reported completion",
         "View the full report in the Staff inbox",
-        "Asked @",
-        "Formulate a question for @"
     ]
     if any(trigger in prompt_text for trigger in peer_triggers):
         guidance = (
             "\n\n[SYSTEM INSTRUCTION: This turn involves inter-staff messaging. "
-            "If your response is intended for another Staff member, do NOT write it solely as plain chat text. "
-            "Use peer_tools for persistent Staff or recruit_messaging for recruits to send your message/reply directly to their inbox. "
-            "Do NOT use mailbox_tools for Staff-to-Staff communication; mailbox_tools is reserved strictly for human contacts.]"
+            "If running in a recruited Staff terminal, use peer_tools for persistent Staff or recruit_messaging for recruits. "
+            "If running in main chat (__unresolved_terminal_staff__), peer_tools is blocked by the host; use @-mention syntax in plain text to trigger IPC routing. "
+            "Never use mailbox_tools for Staff communication—mailbox_tools is strictly for human contacts.]"
         )
         if "[SYSTEM INSTRUCTION: This turn involves inter-staff messaging" not in prompt_text:
             return prompt_text + guidance
+
     return prompt_text
 
 

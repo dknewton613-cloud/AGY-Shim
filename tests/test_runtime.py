@@ -13,11 +13,16 @@ def test_peer_messaging_guidance_injection():
     plain_prompt = "What is the capital of France?"
     assert inject_peer_messaging_guidance(plain_prompt) == plain_prompt
 
+    formulate_prompt = "Asked @Haalee to check status"
+    formulate_guided = inject_peer_messaging_guidance(formulate_prompt)
+    assert "[SYSTEM INSTRUCTION: You are formulating an in-chat message" in formulate_guided
+    assert "Output ONLY the plain-text question" in formulate_guided
+
     peer_prompt = "Peer message from @Haalee: please report status"
     guided_prompt = inject_peer_messaging_guidance(peer_prompt)
     assert "[SYSTEM INSTRUCTION: This turn involves inter-staff messaging" in guided_prompt
-    assert "Use peer_tools for persistent Staff or recruit_messaging for recruits" in guided_prompt
-    assert "Do NOT use mailbox_tools for Staff-to-Staff communication" in guided_prompt
+    assert "If running in a recruited Staff terminal" in guided_prompt
+    assert "Never use mailbox_tools for Staff communication" in guided_prompt
 
 
 def test_protobuf_schema_fallback_logging():
