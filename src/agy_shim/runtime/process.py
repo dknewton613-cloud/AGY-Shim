@@ -49,7 +49,8 @@ def inject_peer_messaging_guidance(prompt_text):
         guidance = (
             "\n\n[SYSTEM INSTRUCTION: This turn involves inter-staff messaging. "
             "If your response is intended for another Staff member, do NOT write it solely as plain chat text. "
-            "Use peer_tools (or recruit_messaging / mailbox_tools) to send your message/reply directly to their inbox.]"
+            "Use peer_tools for persistent Staff or recruit_messaging for recruits to send your message/reply directly to their inbox. "
+            "Do NOT use mailbox_tools for Staff-to-Staff communication; mailbox_tools is reserved strictly for human contacts.]"
         )
         if "[SYSTEM INSTRUCTION: This turn involves inter-staff messaging" not in prompt_text:
             return prompt_text + guidance

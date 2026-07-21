@@ -16,7 +16,8 @@ def test_peer_messaging_guidance_injection():
     peer_prompt = "Peer message from @Haalee: please report status"
     guided_prompt = inject_peer_messaging_guidance(peer_prompt)
     assert "[SYSTEM INSTRUCTION: This turn involves inter-staff messaging" in guided_prompt
-    assert "Use peer_tools" in guided_prompt
+    assert "Use peer_tools for persistent Staff or recruit_messaging for recruits" in guided_prompt
+    assert "Do NOT use mailbox_tools for Staff-to-Staff communication" in guided_prompt
 
 
 def test_protobuf_schema_fallback_logging():
