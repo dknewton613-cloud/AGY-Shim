@@ -34,6 +34,28 @@ def unsupported_slash_command(prompt_text):
     return command
 
 
+def inject_peer_messaging_guidance(prompt_text):
+    """Detect peer staff messages or completion notices and inject routing guidance."""
+    if not prompt_text:
+        return prompt_text
+    peer_triggers = [
+        "Peer message from @",
+        "reported completion",
+        "View the full report in the Staff inbox",
+        "Asked @",
+        "Formulate a question for @"
+    ]
+    if any(trigger in prompt_text for trigger in peer_triggers):
+        guidance = (
+            "\n\n[SYSTEM INSTRUCTION: This turn involves inter-staff messaging. "
+            "If your response is intended for another Staff member, do NOT write it solely as plain chat text. "
+            "Use peer_tools (or recruit_messaging / mailbox_tools) to send your message/reply directly to their inbox.]"
+        )
+        if "[SYSTEM INSTRUCTION: This turn involves inter-staff messaging" not in prompt_text:
+            return prompt_text + guidance
+    return prompt_text
+
+
 def terminate_process_tree(proc, log_func=None):
     if not proc or proc.poll() is not None:
         return

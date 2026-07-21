@@ -5,7 +5,18 @@ from pathlib import Path
 from agy_shim.runtime.audit import check_agy_logs_for_error
 from agy_shim.runtime.database import extract_text_from_step_payload, get_proto_field, read_varint
 from agy_shim.runtime.formatting import compute_safe_stream_delta, escape_plain_text_backslashes, get_stable_raw_text
+from agy_shim.runtime.process import inject_peer_messaging_guidance
 from agy_shim.session import SessionStore, ConversationIdHolder
+
+
+def test_peer_messaging_guidance_injection():
+    plain_prompt = "What is the capital of France?"
+    assert inject_peer_messaging_guidance(plain_prompt) == plain_prompt
+
+    peer_prompt = "Peer message from @Haalee: please report status"
+    guided_prompt = inject_peer_messaging_guidance(peer_prompt)
+    assert "[SYSTEM INSTRUCTION: This turn involves inter-staff messaging" in guided_prompt
+    assert "Use peer_tools" in guided_prompt
 
 
 def test_protobuf_schema_fallback_logging():

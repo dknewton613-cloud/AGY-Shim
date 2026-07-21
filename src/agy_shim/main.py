@@ -52,6 +52,7 @@ try:
         build_child_environment,
         find_agy_path,
         get_prompt_timeout_seconds,
+        inject_peer_messaging_guidance,
         terminate_process_tree as _runtime_terminate_process_tree,
         unsupported_slash_command,
         verify_platform,
@@ -312,6 +313,7 @@ def handle_prompt(req_id, params, session_store, conversations_dir):
     prompt_list = params.get("prompt", [])
     prompt_text = "\n".join([p.get("text", "") for p in prompt_list if p.get("type") == "text"])
     prompt_text = prompt_text.strip()
+    prompt_text = inject_peer_messaging_guidance(prompt_text)
     
     prompt_command = (
         prompt_text.split(None, 1)[0].lower()
